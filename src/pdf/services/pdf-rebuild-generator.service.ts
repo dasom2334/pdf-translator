@@ -106,7 +106,17 @@ export class PdfRebuildGeneratorService implements IPdfRebuildGenerator {
     try {
       const fontBytes = this.readFontBytes(fontPath);
       if (fontBytes) customFont = await newDoc.embedFont(fontBytes);
-    } catch {
+      else
+        this.logger.warn(
+          `폰트 파일을 찾을 수 없어 Helvetica로 대체합니다 (${fontPath}). ` +
+            '한글 등 CJK 문자는 렌더링되지 않습니다.',
+        );
+    } catch (err) {
+      // 조용히 폴백하면 한글이 안 나온 채로 PDF가 정상 생성돼 원인 추적이 어렵다.
+      this.logger.warn(
+        `폰트 임베딩에 실패해 Helvetica로 대체합니다 (${fontPath}): ${(err as Error).message}. ` +
+          '한글 등 CJK 문자는 렌더링되지 않습니다.',
+      );
       customFont = null;
     }
 
