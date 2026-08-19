@@ -5,8 +5,11 @@ import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
 import { PDFDocument } from 'pdf-lib';
-import { PdfOverlayGeneratorService, stripBtEtFromPdfBytes } from './pdf-overlay-generator.service';
+import { PdfOverlayGeneratorService } from './pdf-overlay-generator.service';
+import { PdfExtractorService } from './pdf-extractor.service';
 import { TextBlock } from '../interfaces';
+
+const FIXTURE = path.join(__dirname, '../../../test/fixtures/compressed-two-column.pdf');
 
 // ---------------------------------------------------------------------------
 // Helpers
@@ -265,61 +268,63 @@ describe('PdfOverlayGeneratorService', () => {
   });
 
   // -------------------------------------------------------------------------
-  // PDF 콘텐츠 스트림에서 텍스트 명령어(BT...ET) 제거
+  // 원문 제거 — 이 모드의 존재 이유. 실제 압축 PDF로 검증한다.
   // -------------------------------------------------------------------------
 
-  describe('stripBtEtFromPdfBytes', () => {
-    it('should return changed=false for a buffer with no BT/ET operators', () => {
-      const buf = Buffer.from('%PDF-1.4\nsome content without BT-ET markers');
-      const { changed } = stripBtEtFromPdfBytes(buf);
-      expect(changed).toBe(false);
+  describe('원문 텍스트 제거', () => {
+    it('번역한 페이지의 원문이 출력물에서 사라진다', async () => {
+      const fixture = fs.readFileSync(FIXTURE);
+      const outputPath = path.join(tmpDir, 'output-stripped.pdf');
+      const blocks: TextBlock[] = [
+        makeBlock({ page: 1, x: 30, y: 51, width: 150, translatedText: '번역된 문장' }),
+      ];
+
+      await service.overlay(fixture, blocks, outputPath, TEST_FONT_OPTIONS);
+
+      const extracted = await new PdfExtractorService().extractBlocks(
+        fs.readFileSync(outputPath),
+      );
+      const texts = extracted.map((b) => b.text).join(' ');
+      expect(texts).not.toContain('The quick brown fox');
+      expect(texts).not.toContain('Every good developer');
     });
 
-    it('should remove a simple BT...ET block and return changed=true', () => {
-      // Construct a buffer that contains a BT...ET segment surrounded by whitespace
-      const before = Buffer.from('stream\n');
-      const btEt = Buffer.from('BT\n/Helvetica 12 Tf\n(Hello) Tj\nET\n');
-      const after = Buffer.from('endstream');
-      const input = Buffer.concat([before, btEt, after]);
+    it('번역 대상이 아닌 페이지의 원문은 지우지 않는다', async () => {
+      const doc = await PDFDocument.load(fs.readFileSync(FIXTURE));
+      const [source] = await doc.copyPages(doc, [0]);
+      doc.addPage(source); // 2페이지짜리 — 1페이지만 번역한다
+      const twoPage = Buffer.from(await doc.save());
 
-      const { strippedBytes, changed } = stripBtEtFromPdfBytes(input);
-      expect(changed).toBe(true);
+      const outputPath = path.join(tmpDir, 'output-page1-only.pdf');
+      await service.overlay(
+        twoPage,
+        [makeBlock({ page: 1, x: 30, y: 51, translatedText: '번역' })],
+        outputPath,
+        TEST_FONT_OPTIONS,
+      );
 
-      // The output should have the same length as the input
-      expect(strippedBytes.length).toBe(input.length);
-
-      // The BT and ET bytes should have been replaced with spaces
-      const output = strippedBytes.toString('latin1');
-      expect(output).not.toContain('BT\n');
-      expect(output).not.toContain('\nET\n');
+      const pages = await new PdfExtractorService().extractBlocksByPages(
+        fs.readFileSync(outputPath),
+      );
+      expect(pages[0].map((b) => b.text).join(' ')).not.toContain('The quick brown fox');
+      expect(pages[1].map((b) => b.text).join(' ')).toContain('The quick brown fox');
     });
 
-    it('should handle multiple BT...ET segments', () => {
-      const input = Buffer.from('q\nBT\n(First) Tj\nET\nsome ops\nBT\n(Second) Tj\nET\nQ\n');
-      const { strippedBytes, changed } = stripBtEtFromPdfBytes(input);
-      expect(changed).toBe(true);
-      const output = strippedBytes.toString('latin1');
-      // Neither text segment should remain as-is
-      expect(output).not.toMatch(/BT\n/);
-    });
+    it('출력물을 래스터화하지 않는다 — 이미지 XObject가 늘지 않는다', async () => {
+      const fixture = fs.readFileSync(FIXTURE);
+      const outputPath = path.join(tmpDir, 'output-vector.pdf');
 
-    it('should not modify buffer when BT appears without a matching ET', () => {
-      // BT with no ET — scanner should skip and not corrupt the buffer
-      const input = Buffer.from('stream\nBT\n(text) Tj\nendstream');
-      const { changed } = stripBtEtFromPdfBytes(input);
-      // Depending on implementation, changed may be false (no valid BT/ET pair)
-      // We primarily check that the function does not throw
-      expect(typeof changed).toBe('boolean');
-    });
+      await service.overlay(
+        fixture,
+        [makeBlock({ page: 1, x: 30, y: 51, translatedText: '번역' })],
+        outputPath,
+        TEST_FONT_OPTIONS,
+      );
 
-    it('should not treat ET inside a string literal as a segment end', () => {
-      // 'ET' appears inside parentheses string — but at the byte level it IS
-      // treated as a potential ET; this test documents the known limitation
-      // (conservative implementation is acceptable).
-      const input = Buffer.from('BT\n/F1 12 Tf\nET\n');
-      const { strippedBytes, changed } = stripBtEtFromPdfBytes(input);
-      expect(changed).toBe(true);
-      expect(strippedBytes.length).toBe(input.length);
+      const written = fs.readFileSync(outputPath).toString('latin1');
+      expect(written).not.toContain('/Subtype /Image');
+      // 페이지를 이미지로 구우면 파일이 몇 배로 커진다
+      expect(written.length).toBeLessThan(fixture.length * 3);
     });
   });
 });

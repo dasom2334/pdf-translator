@@ -1,19 +1,13 @@
 import * as fs from 'fs';
 import * as path from 'path';
-import {
-  Injectable,
-  InternalServerErrorException,
-  Logger,
-} from '@nestjs/common';
-import { PDFDocument, rgb, StandardFonts } from 'pdf-lib';
+import { Injectable, InternalServerErrorException, Logger } from '@nestjs/common';
+import { PDFDocument, PDFFont, rgb, StandardFonts } from 'pdf-lib';
 import * as fontkit from '@pdf-lib/fontkit';
 import { IPdfOverlayGenerator, PdfGenerateOptions, TextBlock } from '../interfaces';
-import { renderPdfPages, RenderedPage } from '../utils/pdf-page-renderer';
+import { stripTextObjects } from '../utils/pdf-text-stripper';
 
 const MIN_FONT_SIZE = 4;
 const ELLIPSIS = '...';
-/** Fraction of fontSize added below the baseline to cover descenders (g, p, y 등). */
-const DESCENDER_PAD_RATIO = 0.2;
 
 /**
  * Default bundled font path (Noto Sans CJK KR).
@@ -25,79 +19,15 @@ const DEFAULT_FONT_PATH = path.resolve(
 );
 
 /**
- * Remove BT...ET text-rendering segments from raw PDF byte content.
+ * overlay 모드 — 원본 PDF에서 텍스트 오브젝트만 지우고 같은 좌표에 번역문을 그린다.
  *
- * This works at the raw-byte level by scanning for the literal byte sequences
- * `BT` and `ET` (preceded/followed by whitespace or stream boundaries) and
- * replacing everything between them (inclusive) with spaces, preserving the
- * original stream length so no cross-reference table rewrite is required.
+ * 원본은 그대로 둔다. 페이지를 이미지로 굽지 않으므로 배경·도형·이미지가 벡터 품질로
+ * 남고, 출력물의 텍스트는 진짜 텍스트라 선택·검색이 된다.
  *
- * This approach is effective for PDFs whose content streams are not
- * compressed (e.g., PDFs produced by most word processors with plain text
- * streams). For PDFs with fully-compressed content streams the markers will
- * not be found and the function returns `changed: false`.
- *
- * @param pdfBytes  Raw bytes of the original PDF.
- * @returns         Modified bytes and a flag indicating whether any BT/ET
- *                  segment was found and removed.
+ * 이전 구현은 페이지를 144dpi로 래스터화해 배경으로 깔고 그 위에 흰 박스를 그렸다.
+ * 원문 텍스트 오브젝트를 지울 수 없다는 전제(Issue #50) 때문이었는데, 그 전제가 틀렸다 —
+ * 압축된 콘텐츠 스트림을 풀면 지울 수 있다. `pdf-text-stripper.ts` 참조.
  */
-export function stripBtEtFromPdfBytes(pdfBytes: Buffer): {
-  strippedBytes: Buffer;
-  changed: boolean;
-} {
-  const buf = Buffer.from(pdfBytes); // mutable copy
-  let changed = false;
-  let i = 0;
-
-  const isWhitespaceOrBoundary = (pos: number): boolean =>
-    pos < 0 ||
-    pos >= buf.length ||
-    buf[pos] === 0x20 ||
-    buf[pos] === 0x09 ||
-    buf[pos] === 0x0a ||
-    buf[pos] === 0x0d;
-
-  while (i < buf.length - 1) {
-    if (
-      buf[i] === 0x42 &&
-      buf[i + 1] === 0x54 &&
-      isWhitespaceOrBoundary(i - 1) &&
-      isWhitespaceOrBoundary(i + 2)
-    ) {
-      let j = i + 2;
-      let found = false;
-
-      while (j < buf.length - 1) {
-        if (
-          buf[j] === 0x45 &&
-          buf[j + 1] === 0x54 &&
-          isWhitespaceOrBoundary(j - 1) &&
-          isWhitespaceOrBoundary(j + 2)
-        ) {
-          const endExclusive = j + 2;
-          for (let k = i; k < endExclusive; k++) {
-            buf[k] = 0x20;
-          }
-          changed = true;
-          i = endExclusive;
-          found = true;
-          break;
-        }
-        j++;
-      }
-
-      if (!found) {
-        i += 2;
-      }
-      continue;
-    }
-
-    i++;
-  }
-
-  return { strippedBytes: buf, changed };
-}
-
 @Injectable()
 export class PdfOverlayGeneratorService implements IPdfOverlayGenerator {
   private readonly logger = new Logger(PdfOverlayGeneratorService.name);
@@ -152,7 +82,6 @@ export class PdfOverlayGeneratorService implements IPdfOverlayGenerator {
     outputPath: string,
     options?: PdfGenerateOptions,
   ): Promise<void> {
-    // Group translated blocks by page number
     const blocksByPage = new Map<number, TextBlock[]>();
     for (const block of blocks) {
       if (!block.translatedText) continue;
@@ -160,127 +89,124 @@ export class PdfOverlayGeneratorService implements IPdfOverlayGenerator {
       blocksByPage.get(block.page)!.push(block);
     }
 
-    // Only render pages that actually have translated blocks — avoids rasterizing
-    // the entire PDF when --pages selects a small subset of a large document.
-    const usedPages = new Set(blocksByPage.keys());
-    // usedPages가 비어 있으면 렌더링할 페이지가 없으므로 빈 Map을 직접 사용
-    const pageImages: Map<number, RenderedPage> =
-      usedPages.size > 0 ? await renderPdfPages(originalBuffer, usedPages) : new Map();
-
-    // Load original PDF for copying pages that need no overlay.
-    let srcDoc: PDFDocument;
+    let pdfDoc: PDFDocument;
     try {
-      srcDoc = await PDFDocument.load(originalBuffer);
+      pdfDoc = await PDFDocument.load(originalBuffer);
     } catch (err) {
       throw new InternalServerErrorException(
-        `PDF 페이지 렌더링 실패: ${(err as Error).message}`,
+        `원본 PDF를 열지 못했습니다: ${(err as Error).message}`,
       );
     }
-    const totalPages = srcDoc.getPageCount();
-
-    // Build a new PDF document.
-    const pdfDoc = await PDFDocument.create();
     pdfDoc.registerFontkit(fontkit);
 
-    // Load font (bytes cached per path to avoid repeated 16MB disk reads)
-    const fontPath = options?.fontPath ?? DEFAULT_FONT_PATH;
-    let customFont: Awaited<ReturnType<PDFDocument['embedFont']>> | null = null;
-    try {
-      const fontBytes = this.readFontBytes(fontPath);
-      if (fontBytes) customFont = await pdfDoc.embedFont(fontBytes);
-    } catch {
-      customFont = null;
+    // 번역문을 그릴 페이지에서만 원문을 지운다 — --pages로 일부만 번역했을 때
+    // 나머지 페이지의 원문이 사라지면 안 된다.
+    const removed = stripTextObjects(pdfDoc, new Set(blocksByPage.keys()));
+    if (blocksByPage.size > 0 && removed === 0) {
+      // 스캔 PDF이거나 암호화된 스트림 — 원문이 남은 채 번역문이 겹쳐 그려진다.
+      this.logger.warn(
+        '원문 텍스트를 제거하지 못했습니다. 원문 위에 번역문이 겹칠 수 있습니다 ' +
+          '(스캔 PDF이거나 콘텐츠 스트림을 해석할 수 없는 경우).',
+      );
     }
-    const fallbackFont = await pdfDoc.embedFont(StandardFonts.Helvetica);
-    const font = customFont ?? fallbackFont;
 
-    // For each page: if it has overlay blocks, rasterize + overlay; otherwise copy as-is.
-    for (let pageNum = 1; pageNum <= totalPages; pageNum++) {
-      const rendered = pageImages.get(pageNum);
+    const font = await this.embedFont(pdfDoc, options?.fontPath ?? DEFAULT_FONT_PATH);
+    const pageCount = pdfDoc.getPageCount();
 
-      if (!rendered) {
-        // No translated blocks on this page — copy directly from the original PDF
-        // without rasterization, preserving vector quality and saving memory.
-        try {
-          const [copiedPage] = await pdfDoc.copyPages(srcDoc, [pageNum - 1]);
-          pdfDoc.addPage(copiedPage);
-        } catch (err) {
-          throw new InternalServerErrorException(
-            `페이지 ${pageNum} 복사 실패: ${(err as Error).message}`,
-          );
-        }
+    for (const [pageNumber, pageBlocks] of blocksByPage) {
+      if (pageNumber < 1 || pageNumber > pageCount) {
+        this.logger.warn(`페이지 ${pageNumber}이 원본 범위를 벗어나 건너뜁니다.`);
         continue;
       }
+      const page = pdfDoc.getPage(pageNumber - 1);
+      const { height } = page.getSize();
 
-      const { pngBuffer, width, height } = rendered;
-
-      let pngImage;
-      try {
-        pngImage = await pdfDoc.embedPng(pngBuffer);
-      } catch (err) {
-        throw new InternalServerErrorException(
-          `페이지 ${pageNum} 이미지 임베딩 실패: ${(err as Error).message}`,
+      // 회전된 페이지는 추출 좌표계(pdfjs 뷰포트)와 그리기 좌표계가 어긋난다.
+      if (page.getRotation().angle % 360 !== 0) {
+        this.logger.warn(
+          `페이지 ${pageNumber}이 ${page.getRotation().angle}도 회전돼 있어 번역문 위치가 어긋날 수 있습니다.`,
         );
       }
 
-      const page = pdfDoc.addPage([width, height]);
-
-      // Draw the rendered page image as full-page background
-      page.drawImage(pngImage, { x: 0, y: 0, width, height });
-
-      // Overlay translated text blocks
-      for (const block of blocksByPage.get(pageNum) ?? []) {
-        // pdf-lib uses bottom-left origin; pdfjs extraction uses top-left origin
-        const pdfY = height - block.y - block.height;
-
-        // Cover original text in the rasterized image with a white box.
-        // Descenders (g, p, y) extend below the baseline, so pad downward.
-        const descenderPad = block.fontSize * DESCENDER_PAD_RATIO;
-        page.drawRectangle({
-          x: block.x,
-          y: pdfY - descenderPad,
-          width: block.width,
-          height: block.height + descenderPad,
-          color: rgb(1, 1, 1),
-          opacity: 1,
-        });
-
-        const measureWidth = (t: string, size: number): number => {
-          try {
-            return font.widthOfTextAtSize(t, size);
-          } catch {
-            return t.length * size * 0.6;
-          }
-        };
-
-        const { text: fittedText, fontSize: fittedSize } = this.fitText(
-          block.translatedText!,
-          block.width,
-          block.fontSize,
-          measureWidth,
-        );
-
-        if (!fittedText) continue;
-
-        const yOffset = (block.height - fittedSize) / 2;
-
-        try {
-          page.drawText(fittedText, {
-            x: block.x,
-            y: pdfY + yOffset,
-            size: fittedSize,
-            font,
-            color: rgb(0, 0, 0),
-          });
-        } catch (err) {
-          this.logger.warn(
-            `블록 렌더링 실패 (page=${block.page}, x=${block.x}, y=${block.y}): ${err instanceof Error ? err.message : String(err)}`,
-          );
-        }
+      for (const block of pageBlocks) {
+        this.drawBlock(page, block, height, font);
       }
     }
 
-    // Serialize and write
+    await this.write(pdfDoc, outputPath);
+  }
+
+  private async embedFont(pdfDoc: PDFDocument, fontPath: string): Promise<PDFFont> {
+    try {
+      const fontBytes = this.readFontBytes(fontPath);
+      if (fontBytes) {
+        // subset: true를 쓰면 안 된다. 번들 폰트가 CFF 기반 OTF(Noto Sans CJK KR)인데
+        // pdf-lib의 CFF 서브셋이 글리프를 흘린다 — 문자열이 수십 개를 넘어가면 라틴 글자
+        // 상당수가 빈칸으로 렌더된다(실측: 43줄에서 재현, 2줄에서는 정상).
+        // 대가는 폰트 통째 임베딩(약 13MB)이다. glyf 기반 TTF로 교체하면 되살릴 수 있다.
+        const font = await pdfDoc.embedFont(fontBytes, { subset: false });
+        if (fontBytes.length > 4 * 1024 * 1024) {
+          this.logger.warn(
+            `폰트를 통째로 임베딩합니다 (${Math.round(fontBytes.length / 1024 / 1024)}MB) — ` +
+              '출력 PDF가 그만큼 커집니다. --font로 더 작은 TTF를 지정하면 줄어듭니다.',
+          );
+        }
+        return font;
+      }
+      this.logger.warn(
+        `폰트 파일을 찾을 수 없어 Helvetica로 대체합니다 (${fontPath}). ` +
+          '한글 등 CJK 문자는 렌더링되지 않습니다.',
+      );
+    } catch (err) {
+      this.logger.warn(
+        `폰트 임베딩에 실패해 Helvetica로 대체합니다 (${fontPath}): ${(err as Error).message}. ` +
+          '한글 등 CJK 문자는 렌더링되지 않습니다.',
+      );
+    }
+    return pdfDoc.embedFont(StandardFonts.Helvetica);
+  }
+
+  private drawBlock(
+    page: ReturnType<PDFDocument['getPage']>,
+    block: TextBlock,
+    pageHeight: number,
+    font: PDFFont,
+  ): void {
+    // TextBlock은 좌상단 원점, pdf-lib은 좌하단 원점이다.
+    const pdfY = pageHeight - block.y - block.height;
+
+    const measureWidth = (t: string, size: number): number => {
+      try {
+        return font.widthOfTextAtSize(t, size);
+      } catch {
+        return t.length * size * 0.6;
+      }
+    };
+
+    const { text, fontSize } = this.fitText(
+      block.translatedText!,
+      block.width,
+      block.fontSize,
+      measureWidth,
+    );
+    if (!text) return;
+
+    try {
+      page.drawText(text, {
+        x: block.x,
+        y: pdfY + (block.height - fontSize) / 2,
+        size: fontSize,
+        font,
+        color: rgb(0, 0, 0),
+      });
+    } catch (err) {
+      this.logger.warn(
+        `블록 렌더링 실패 (page=${block.page}, x=${block.x}, y=${block.y}): ${err instanceof Error ? err.message : String(err)}`,
+      );
+    }
+  }
+
+  private async write(pdfDoc: PDFDocument, outputPath: string): Promise<void> {
     let pdfBytes: Uint8Array;
     try {
       pdfBytes = await pdfDoc.save();
